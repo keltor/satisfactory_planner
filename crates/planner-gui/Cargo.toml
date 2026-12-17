@@ -1,0 +1,23 @@
+[package]
+name = "planner-gui"
+description = "Satisfactory production planner desktop app (GPUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "satisfactory-planner"
+path = "src/main.rs"
+
+[features]
+highs = ["planner-core/highs"]
+
+[dependencies]
+anyhow = "1"
+gpui-kit = "1"
+indexmap = "2"
+planner-core = { path = "../planner-core" }
+
+[build-dependencies]
+embed-resource = "3"
