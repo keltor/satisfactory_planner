@@ -1,4 +1,22 @@
-.venv/
-__pycache__/
-*.pyc
-*.json
+# Build output
+/target/
+
+# Game files: the app reads these from the installed game at startup.
+# Only the bundled fallback data.json is committed.
+/Data/*
+!/Data/data.json
+
+# Personal saves; the shipped examples are committed.
+/Saves/*
+!/Saves/default.json
+!/Saves/max_power.json
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local tooling
+/.github/modernize/

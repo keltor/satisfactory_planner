@@ -1,0 +1,2 @@
+// Resource 1 is the icon GPUI uses for the window and Windows uses for the .exe.
+1 ICON "icon.ico"

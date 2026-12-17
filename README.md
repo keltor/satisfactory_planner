@@ -1,60 +1,142 @@
 # Satisfactory Planner
 
-This repository is no longer being supported.  See the new repository below.
+A desktop production planner for Satisfactory. You choose the outputs, the
+resource limits and the recipes you have unlocked. A linear-programming solver
+then works out which recipes to run and how many machines of each to build.
 
-## New Repository for Web App version
+Version 2 is a Rust rewrite of the original Python tool. The UI is built with
+[GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com), and the model is
+solved with [good_lp](https://github.com/rust-or/good_lp). It no longer needs
+Python, PySimpleGUI, Pyomo or a separately installed GLPK. Save files from the
+Python version load unchanged.
 
-The PySimpleGUI library used to create the UI on this project went private.  It now requires a paid license to use.
+## Requirements
 
-A new repository exists for a web app version of this project using a React frontend here:  [link](https://github.com/Scott1903/satisfactory-solver)
+- A recent stable Rust, 1.88 or newer (`rustup` from <https://rustup.rs>).
+- Windows: Visual Studio Build Tools with the "Desktop development with C++" workload.
+- Linux: the usual GPUI dependencies (Vulkan, `libxkbcommon`, Wayland or X11 headers).
 
-## Applying Satisfactory Updates (Deprecated, see new repository)
-
-`read_docs.py` in Data folder requires that `/Path/To/Satisfactory/CommunityResources/Docs/Docs.json` (these will be coded for your locale, e.g. `en-GB` - pick the matching one) is present in the project directory.
-
-Running that will create the data.json file for this model. (read_docs.py out of date for 1.0, some manual input was needed until an update can be made.)
-
-## Setup (Deprecated, see new repository)
-
-- Install Python 3.8.5 or later. [link](https://www.python.org/downloads/)
-- Install `glpk` open-source solver onto your computer. [link](https://ftp.gnu.org/gnu/glpk/?C=N;O=D) or for Windows: [link](https://winglpk.sourceforge.net/)
-- Set the path where GLPK is installed.
-
-On Windows:
-
-1. Open System Control Panel (Win+X, then select System).
-2. Go to Advanced System Settings.
-3. Click on Environment Variables.
-4. Click New under System variables.
-5. Enter the path to the glpsol.exe: 
-Variable Name: GLPK_PATH
-Variable Value: (example, E:\\Applications\\pyomo glpk\\glpk-4.65\\w64).
-6. Restart your PC after setting the variable.
-
-Install the required packages using pip:
+## Run
 
 ```bash
-pip install -r requirements.txt
-pip install pyinstaller
+cargo run --release -p planner-gui
 ```
 
-You may wish to use a Python [Virtual Environment](https://docs.python.org/3/library/venv.html) to avoid polluting your system Python installation.
+`Saves/default.json` holds the defaults that **Reset** restores. The app looks
+for `Saves/` and `Data/` in the working folder, then next to the executable and
+in its parent folders.
 
-## Usage (Deprecated, see new repository)
+For a standalone build, copy `satisfactory-planner.exe` from `target/release/`
+into a folder that also contains `Data/data.json` and `Saves/`. Every push to
+`main` also builds this folder as a zip, attached to the CI run on GitHub
+(the **SatisfactoryPlanner-windows** artifact).
 
-Run `gui.py` to open the program.
+## Game data
+
+At startup the app reads the recipes and items straight from the installed
+game. The game ships a Docs export at
+`<Satisfactory>/CommunityResources/Docs/en-US.json`. The app looks for it:
+
+1. at the path in `SATISFACTORY_DOCS` (a Docs `.json` file), or in the game
+   folder given by `SATISFACTORY_DIR`;
+2. in every Steam library, starting with the standard
+   `C:\Program Files (x86)\Steam\steamapps\common\Satisfactory`
+   (other libraries come from Steam's `libraryfolders.vdf`);
+3. in the usual Epic Games folders.
+
+The import takes about half a second. The result is cached in
+`%LOCALAPPDATA%\SatisfactoryPlanner` (`~/.cache/satisfactory-planner` on Linux)
+and redone automatically when the game updates. If the game is not installed,
+the app uses the bundled `Data/data.json`. The status bar at the bottom of the
+window shows which data is in use.
+
+## Tabs
+
+| Tab | Purpose |
+| --- | --- |
+| Resource Limits | Maximum extraction of each raw resource, per minute. |
+| Weights | Penalties for the "lowest cost" goal. Each weight has its explanation below it. |
+| Recipes | Enable or disable recipes. A filter box narrows the list. |
+| Inputs | Items supplied from outside the factory. |
+| Outputs | The goal (lowest cost, maximize one item, or maximize sink points) and the items to deliver. |
+| Graph | A flow diagram of the plan, from resources through recipes to products, with the rate on every flow. Drag to pan, Ctrl+wheel or the toolbar to zoom, and hover over a node to highlight its flows. |
+| Results / Products / Ingredients | The plan, what consumes each item, and what each recipe consumes. **Copy as text** copies a tab to the clipboard. |
+
+Machine counts are shown as `[n]`, at 100% clock speed.
+
+## Command-line tools
+
+Solve a saved settings file without the GUI:
 
 ```bash
-python gui.py
+cargo run -p planner-core --bin planner-cli -- Saves/max_power.json --all
 ```
 
-`main.py` is the translator to the model and runs the solver.
-`model.py` creates the model for the solver.
+Without `--data`, the CLI loads game data the same way the app does.
 
-The Saves file contains the saved settings states by the user.
-
-## Build a static executable using PyInstaller
+Refresh the bundled fallback `Data/data.json` from the installed game, or from a
+Docs file you name:
 
 ```bash
-pyinstaller --onefile --windowed --icon=icon.ico --collect-all pyomo --name SatisfactoryPlanner --distpath . gui.py
+cargo run -p planner-core --bin import-docs
+cargo run -p planner-core --bin import-docs -- "path/to/Docs/en-US.json" Data/data.json
 ```
+
+## Solver
+
+The default solver is **microlp**, a pure-Rust simplex. It builds with no extra
+tools and solves a full plan in well under a second.
+
+[HiGHS](https://highs.dev) is available as an option. Building it needs CMake
+and LLVM/libclang (`winget install Kitware.CMake LLVM.LLVM` on Windows):
+
+```bash
+cargo run --release -p planner-gui --features highs
+```
+
+## Model
+
+The model works the same way as the Python version, with one exception (see
+"Changes from the Python version" below). Each item balances
+`supplied + produced = delivered + consumed`. Raw resources stay within their
+limits. Extraction costs 0.168 MW per unit/min. The goal is one of:
+
+- **Lowest weighted cost**: power, items on belts, machines, raw resources,
+  "buildings scaled" (machine complexity) and "resources scaled" (rare
+  resources cost more), plus a large penalty for leftover nuclear waste.
+- **Maximize an item**.
+- **Maximize AWESOME Sink points**.
+
+### Changes from the Python version
+
+- World-only items (Wood, Leaves, Mycelia, creature remains, Power Slugs, FICSMAS
+  Gifts) are used only up to the amounts you list on the Inputs tab. The old
+  model treated them as free and unlimited except when maximizing sink points.
+  With current game data, which includes the Power Slug → Power Shard recipes,
+  that let the solver "farm" free Power Shards.
+- The solver reports when a plan is infeasible or unbounded. The old tool showed
+  whatever GLPK left behind.
+- The data no longer needs the hand-added `Power_Produced_Other/Fuel/Nuclear`
+  items. Total power comes from `Power_Produced`.
+
+`cargo test -p planner-core` runs regression tests. They compare the Rust
+model with results from the original Pyomo/GLPK model on the game 1.0 data in
+`crates/planner-core/tests/fixtures/`.
+
+## Layout
+
+```text
+crates/planner-core   game data, settings, LP model, reports, CLI tools (no UI)
+crates/planner-gui    the GPUI desktop app
+Data/data.json        bundled game data, used when the game is not installed
+Saves/                settings files; default.json is the startup/reset state
+```
+
+Version 1 of this tool was written in Python. It is still in the git history.
+
+## License
+
+The Rust code in this repository is released under the [MIT License](LICENSE).
+
+Satisfactory and its game data are property of Coffee Stain Studios. The
+planner reads the data from your own installed copy of the game.

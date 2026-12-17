@@ -1,0 +1,21 @@
+[package]
+name = "planner-core"
+description = "Data model, LP solver and reports for the Satisfactory production planner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Use the HiGHS solver instead of the pure-Rust microlp simplex.
+# Building HiGHS needs CMake and libclang (LLVM) on PATH.
+highs = ["good_lp/highs"]
+
+[dependencies]
+good_lp = { version = "1.16", default-features = false, features = ["microlp"] }
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
