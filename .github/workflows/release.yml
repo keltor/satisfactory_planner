@@ -1,0 +1,62 @@
+name: Release
+
+# Pushing a version tag (v2.1.0) builds the Windows app and publishes it as a
+# GitHub release. The tag must match the version in Cargo.toml.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows release
+    runs-on: windows-latest
+    steps:
+      # actions/checkout can't fetch from a SHA-256 repository (see ci.yml).
+      - name: Check out
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='Checked out %H'
+      - name: Check the tag matches the version
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo build --release -p planner-gui
+      - name: Package
+        shell: pwsh
+        run: |
+          $dir = "dist/SatisfactoryPlanner"
+          New-Item -ItemType Directory -Force "$dir/Data", "$dir/Saves" | Out-Null
+          Copy-Item target/release/satisfactory-planner.exe $dir
+          Copy-Item Data/data.json "$dir/Data"
+          Copy-Item Saves/*.json "$dir/Saves"
+          Copy-Item LICENSE, README.md $dir
+          Compress-Archive -Path $dir -DestinationPath "SatisfactoryPlanner-$env:GITHUB_REF_NAME-windows.zip"
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "SatisfactoryPlanner-$GITHUB_REF_NAME-windows.zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Satisfactory Planner $GITHUB_REF_NAME" \
+            --generate-notes

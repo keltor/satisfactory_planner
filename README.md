@@ -10,6 +10,18 @@ solved with [good_lp](https://github.com/rust-or/good_lp). It no longer needs
 Python, PySimpleGUI, Pyomo or a separately installed GLPK. Save files from the
 Python version load unchanged.
 
+## Download
+
+Windows builds are on the
+[Releases](https://github.com/keltor/satisfactory_planner/releases) page.
+Unzip `SatisfactoryPlanner-<version>-windows.zip` anywhere and run
+`satisfactory-planner.exe`. If Satisfactory is installed, the planner reads the
+game data from it on startup.
+
+To publish a release, set the version in `Cargo.toml`, merge it to `main`,
+then tag that commit and push the tag (`git tag v2.1.0 && git push origin v2.1.0`).
+The **Release** workflow builds the zip and publishes it.
+
 ## Requirements
 
 - A recent stable Rust, 1.88 or newer (`rustup` from <https://rustup.rs>).
