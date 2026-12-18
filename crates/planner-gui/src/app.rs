@@ -471,8 +471,7 @@ impl PlannerApp {
                 match plan {
                     Ok(plan) => {
                         this.result = Some(Rc::new(PlanView::new(&this.data, settings, plan, elapsed)));
-                        this.graph.fit_pending = true;
-                        this.graph.hover = None;
+                        this.graph.reset();
                         this.page = Page::Results;
                     }
                     Err(e) => window.push_notification(Notification::error(e.to_string()), cx),

@@ -259,19 +259,149 @@ fn graph_flows_balance() {
         );
     }
 
-    // Edges go left to right except around cycles; nodes in a column don't overlap.
-    for a in &g.nodes {
-        for b in &g.nodes {
-            if !std::ptr::eq(a, b) && a.layer == b.layer {
+    check_layouts(&g);
+}
+
+/// Both layouts: no two nodes overlap; subfactory boxes hold their members,
+/// do not overlap each other and do not cover other nodes.
+fn check_layouts(g: &planner_core::graph::Graph) {
+    for grouped in [false, true] {
+        let lay = g.layout(grouped);
+        let rects: Vec<_> = (0..g.nodes.len()).map(|i| lay.node_rect(g, i)).collect();
+        for (i, a) in rects.iter().enumerate() {
+            assert!(a.x >= 0.0 && a.y >= 0.0);
+            for (j, b) in rects.iter().enumerate().skip(i + 1) {
                 assert!(
-                    a.y + a.height <= b.y + 0.01 || b.y + b.height <= a.y + 0.01,
-                    "{} overlaps {}",
-                    a.title,
-                    b.title
+                    !a.overlaps(b),
+                    "grouped={grouped}: {} overlaps {}",
+                    g.nodes[i].title,
+                    g.nodes[j].title
                 );
             }
         }
+        let boxes: Vec<_> = (0..g.groups.len()).map(|gi| lay.group_rect(g, gi)).collect();
+        assert_eq!(boxes.iter().all(Option::is_some), grouped || g.groups.is_empty());
+        for (gi, b) in boxes.iter().enumerate() {
+            let Some(b) = b else { continue };
+            for (i, r) in rects.iter().enumerate() {
+                if g.nodes[i].group == Some(gi) {
+                    assert!(b.contains(r));
+                } else {
+                    assert!(
+                        !b.overlaps(r),
+                        "{} covers {}",
+                        g.groups[gi].title,
+                        g.nodes[i].title
+                    );
+                }
+            }
+            for (gj, c) in boxes.iter().enumerate().skip(gi + 1) {
+                let c = c.unwrap();
+                assert!(
+                    !b.overlaps(&c),
+                    "{} overlaps {}",
+                    g.groups[gi].title,
+                    g.groups[gj].title
+                );
+            }
+        }
+        for e in 0..g.edges.len() {
+            let (x, y) = lay.label_position(g, e);
+            assert!(x.is_finite() && y.is_finite());
+        }
     }
+}
+
+#[test]
+fn subfactories_partition_the_recipes() {
+    use planner_core::graph::{self, Link, NodeKind};
+    let data = data();
+    let mut s = default_settings();
+    s.outputs.insert("Desc_ModularFrameHeavy_C".into(), 10.0);
+    s.outputs.insert("Desc_Computer_C".into(), 5.0);
+    let plan = planner_core::optimize(&data, &s).unwrap();
+    let g = graph::build(&data, &s, &plan);
+
+    assert!(g.groups.len() > 1, "{}", g.groups.len());
+    for (i, n) in g.nodes.iter().enumerate() {
+        match n.kind {
+            NodeKind::Recipe => assert!(n.group.is_some(), "{} has no subfactory", n.title),
+            NodeKind::Product | NodeKind::Byproduct | NodeKind::Sink | NodeKind::Power => {
+                assert!(n.group.is_none())
+            }
+            _ => {}
+        }
+        if let Some(gi) = n.group {
+            assert!(g.groups[gi].members.contains(&i));
+        }
+    }
+    let members: usize = g.groups.iter().map(|gr| gr.members.len()).sum();
+    assert_eq!(members, g.nodes.iter().filter(|n| n.group.is_some()).count());
+
+    // Each requested product has a subfactory named after it.
+    for title in ["Heavy Modular Frame", "Computer"] {
+        assert!(
+            g.groups.iter().any(|gr| gr.title == title),
+            "no {title} subfactory"
+        );
+    }
+
+    // Details link to real nodes and groups; machine totals add up.
+    for d in g
+        .nodes
+        .iter()
+        .map(|n| &n.details)
+        .chain(g.groups.iter().map(|gr| &gr.details))
+    {
+        assert!(!d.title.is_empty());
+        for row in d.sections.iter().flat_map(|s| &s.rows) {
+            match row.link {
+                Some(Link::Node(i)) => assert!(i < g.nodes.len()),
+                Some(Link::Group(gi)) => assert!(gi < g.groups.len()),
+                None => {}
+            }
+        }
+    }
+    let machines = |d: &graph::Details| -> u64 {
+        d.sections[0]
+            .rows
+            .iter()
+            .find(|r| r.label == "Machines")
+            .map(|r| r.value.parse().unwrap())
+            .unwrap()
+    };
+    let in_groups: u64 = g.groups.iter().map(|gr| machines(&gr.details)).sum();
+    let in_plan: u64 = plan
+        .recipes_used
+        .iter()
+        .map(|(_, m)| graph::machine_count(*m))
+        .sum();
+    assert_eq!(in_groups, in_plan);
+
+    check_layouts(&g);
+}
+
+#[test]
+fn moving_nodes_updates_the_layout() {
+    let data = data();
+    let mut s = default_settings();
+    s.outputs.insert("Desc_ModularFrameHeavy_C".into(), 10.0);
+    let plan = planner_core::optimize(&data, &s).unwrap();
+    let g = planner_core::graph::build(&data, &s, &plan);
+    let mut lay = g.layout(true);
+    let gi = 0;
+    let before = lay.group_rect(&g, gi).unwrap();
+    let members = g.groups[gi].members.clone();
+    let (dx, dy) = lay.translate(&g, &members, 500.0, 250.0);
+    assert_eq!((dx, dy), (500.0, 250.0));
+    let after = lay.group_rect(&g, gi).unwrap();
+    assert!((after.x - before.x - 500.0).abs() < 1e-9 && (after.y - before.y - 250.0).abs() < 1e-9);
+    // Nothing moves off the top-left of the canvas.
+    lay.translate(&g, &members, -1e6, -1e6);
+    let r = lay.group_rect(&g, gi).unwrap();
+    assert!(r.x.abs() < 1e-9 && r.y.abs() < 1e-9, "{r:?}");
+    let (w, h) = lay.size(&g);
+    assert!(w > 0.0 && h > 0.0);
 }
 
 #[test]
@@ -283,5 +413,7 @@ fn graph_handles_large_plans() {
     let started = std::time::Instant::now();
     let g = planner_core::graph::build(&data, &s, &plan);
     assert!(g.nodes.len() > 100);
+    g.layout(false);
+    g.layout(true);
     assert!(started.elapsed().as_secs_f64() < 2.0, "{:?}", started.elapsed());
 }
