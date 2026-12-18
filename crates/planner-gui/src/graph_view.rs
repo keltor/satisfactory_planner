@@ -29,7 +29,7 @@ const EDGE_HOT: u32 = 0xffc857;
 const SELECTED: u32 = 0x7cc4ff;
 const LABEL: u32 = 0xe8eef4;
 const LABEL_MUTED: u32 = 0xb4c2d0;
-const GROUP_FILL: u32 = 0x34465a;
+const GROUP_FILL: u32 = 0x3a4e64;
 const GROUP_BORDER: u32 = 0x5d7590;
 
 fn node_color(kind: NodeKind) -> u32 {
@@ -499,7 +499,7 @@ impl PlannerApp {
                         .w(px(r.w as f32 * z))
                         .h(px(r.h as f32 * z))
                         .rounded(px(10. * z))
-                        .bg(rgba(GROUP_FILL << 8 | 0xc0))
+                        .bg(rgba(GROUP_FILL << 8 | 0xf5))
                         .border(px(if selected { 2.5 } else { 1.5 }))
                         .border_color(rgb(if selected { SELECTED } else { GROUP_BORDER }))
                         .child(header)
@@ -770,10 +770,12 @@ fn edge_canvas(graph: Rc<Graph>, layout: Rc<Layout>, z: f32, focus: Option<usize
                 } else {
                     rgb(EDGE)
                 };
-                let [a, b, c, d] = layout.curve(&graph, e);
+                let segments = layout.path(&graph, e);
                 let mut path = PathBuilder::stroke(px(if hot(e) { 2.5 } else { 1.6 } * z.max(0.6)));
-                path.move_to(p(a));
-                path.cubic_bezier_to(p(d), p(b), p(c));
+                path.move_to(p(segments[0][0]));
+                for [_, b, c, d] in segments {
+                    path.cubic_bezier_to(p(d), p(b), p(c));
+                }
                 if let Ok(path) = path.build() {
                     window.paint_path(path, color);
                 }

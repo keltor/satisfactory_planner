@@ -4,6 +4,11 @@
 //! grouped layout first lays out each subfactory on its own, then lays out the
 //! subfactories and the remaining nodes as boxes, so subfactories never overlap.
 //! Either can be changed afterwards with [`Layout::translate`].
+//!
+//! Plans are long chains, so a left-to-right drawing comes out much wider
+//! than tall. Both layouts wrap their columns into rows, like lines of text,
+//! choosing the number of rows that brings the drawing closest to the golden
+//! ratio. Flows between rows run along lanes in the gaps between them.
 
 use std::collections::HashSet;
 
@@ -19,6 +24,18 @@ const ROW_GAP: f64 = 28.0;
 /// Vertical space between subfactories.
 const GROUP_GAP: f64 = 48.0;
 const MARGIN: f64 = 40.0;
+/// Width : height the wrapped drawing aims for.
+const GOLDEN_RATIO: f64 = 1.618;
+/// Most rows a drawing is wrapped into.
+const MAX_ROWS: usize = 8;
+/// Space above and below the lanes between two rows.
+const LANE_PAD: f64 = 30.0;
+/// Distance between neighbouring lanes.
+const LANE_GAP: f64 = 8.0;
+/// Extra room on the left of a wrapped drawing, for flows that skip rows.
+const WRAP_CHANNEL: f64 = 50.0;
+/// Corner radius of flows routed between rows.
+const CORNER: f64 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -61,6 +78,8 @@ struct Channel {
     x: f64,
     /// Only for edges inside this subfactory (`None`: edges between them).
     group: Option<usize>,
+    /// The row the strip is in.
+    row: usize,
 }
 
 /// Node positions (top-left corners) and edge attachment points.
@@ -72,9 +91,18 @@ pub struct Layout {
     /// Vertical offset of each edge's attachment point from the top of its nodes.
     pub from_port: Vec<f64>,
     pub to_port: Vec<f64>,
-    /// Nodes the user has moved; their edges' labels sit at the curve's middle.
+    /// Nodes the user has moved; their edges are drawn as plain curves.
     moved: Vec<bool>,
     channels: Vec<Channel>,
+    /// The row each node was placed in.
+    row: Vec<usize>,
+    /// Top and bottom of the gap below each row but the last.
+    gaps: Vec<(f64, f64)>,
+    /// For flows between rows: the lane (y) they leave along, and the one
+    /// they arrive along (the same one between neighbouring rows).
+    lanes: Vec<(f64, f64)>,
+    /// The x of the vertical channel on the left, for flows that skip rows.
+    channel_x: f64,
 }
 
 impl Layout {
@@ -176,8 +204,14 @@ impl Layout {
     /// Where to centre the edge's label: in the column gap nearest the middle
     /// of the edge, so labels on long edges do not sit on top of nodes.
     pub fn label_position(&self, g: &Graph, e: usize) -> (f64, f64) {
-        let c = self.curve(g, e);
         let edge = &g.edges[e];
+        if self.wrapped(g, e) {
+            // On the drop from the source to its lane, in the gap after the source.
+            let (x1, y1) = self.start(g, e);
+            let lane = self.lanes[e].0;
+            return (x1 + COLUMN_GAP / 2.0, y1 + (lane - y1) * 0.3);
+        }
+        let c = self.curve(g, e);
         let (x1, x2) = (c[0].0, c[3].0);
         if self.moved[edge.from] || self.moved[edge.to] || x2 <= x1 {
             return bezier(&c, 0.5);
@@ -199,7 +233,7 @@ impl Layout {
             let mid = (x1 + x2) / 2.0;
             self.channels
                 .iter()
-                .filter(|ch| ch.group == group && ch.x > x1 && ch.x < x2)
+                .filter(|ch| ch.group == group && ch.row == self.row[edge.from] && ch.x > x1 && ch.x < x2)
                 .map(|ch| ch.x)
                 .min_by(|a, b| (a - mid).abs().total_cmp(&(b - mid).abs()))
         };
@@ -213,6 +247,82 @@ impl Layout {
             if bezier(&c, t).0 < x { lo = t } else { hi = t }
         }
         bezier(&c, (lo + hi) / 2.0)
+    }
+
+    /// Whether the edge runs between rows along lanes.
+    fn wrapped(&self, g: &Graph, e: usize) -> bool {
+        let edge = &g.edges[e];
+        self.row[edge.from] != self.row[edge.to] && !self.moved[edge.from] && !self.moved[edge.to]
+    }
+
+    /// The edge as a chain of cubic Béziers, each (start, control 1, control 2,
+    /// end). Within a row it is one [`curve`](Self::curve); between rows it
+    /// drops from the source to a lane in the gap below (or above), runs along
+    /// it (and down the left channel if it skips rows) and rises into the target.
+    pub fn path(&self, g: &Graph, e: usize) -> Vec<[(f64, f64); 4]> {
+        if !self.wrapped(g, e) {
+            return vec![self.curve(g, e)];
+        }
+        let edge = &g.edges[e];
+        let (x1, y1) = self.start(g, e);
+        let (x2, y2) = self.end(g, e);
+        let x2 = x2 - ARROW_LENGTH;
+        let (out_lane, in_lane) = self.lanes[e];
+        let cx = self.channel_x;
+        let xa = x1 + COLUMN_GAP / 2.0;
+        let xb = (x2 - COLUMN_GAP / 2.0).max((cx + x2) / 2.0);
+        let (from_row, to_row) = (self.row[edge.from], self.row[edge.to]);
+        let points: Vec<(f64, f64)> = if to_row == from_row + 1 {
+            vec![
+                (x1, y1),
+                (xa, y1),
+                (xa, out_lane),
+                (xb, out_lane),
+                (xb, y2),
+                (x2, y2),
+            ]
+        } else {
+            vec![
+                (x1, y1),
+                (xa, y1),
+                (xa, out_lane),
+                (cx, out_lane),
+                (cx, in_lane),
+                (xb, in_lane),
+                (xb, y2),
+                (x2, y2),
+            ]
+        };
+        rounded(&points, CORNER)
+    }
+
+    /// Picks a lane in the gaps for every flow between rows.
+    fn assign_lanes(&mut self, g: &Graph) {
+        self.lanes = vec![(0.0, 0.0); g.edges.len()];
+        let mut users: Vec<Vec<(usize, bool)>> = vec![Vec::new(); self.gaps.len()];
+        for (e, edge) in g.edges.iter().enumerate() {
+            let (a, b) = (self.row[edge.from], self.row[edge.to]);
+            for (gap, outgoing) in gaps_used(a, b) {
+                users[gap].push((e, outgoing));
+            }
+        }
+        for (gap, list) in users.iter_mut().enumerate() {
+            // Lanes nearer the top for flows heading further left, so fewer cross.
+            list.sort_by(|a, b| self.x[g.edges[a.0].to].total_cmp(&self.x[g.edges[b.0].to]));
+            for (i, &(e, outgoing)) in list.iter().enumerate() {
+                let y = self.gaps[gap].0 + LANE_PAD + i as f64 * LANE_GAP;
+                if outgoing {
+                    self.lanes[e].0 = y;
+                } else {
+                    self.lanes[e].1 = y;
+                }
+            }
+        }
+        for (e, edge) in g.edges.iter().enumerate() {
+            if self.row[edge.to] == self.row[edge.from] + 1 {
+                self.lanes[e].1 = self.lanes[e].0;
+            }
+        }
     }
 
     /// Spreads each node's edges along its side, ordered by where they lead.
@@ -250,6 +360,52 @@ impl Layout {
     }
 }
 
+/// The gaps a flow from row `a` to row `b` uses, and whether it leaves (rather
+/// than arrives) along each: the gap after the source's row (before it, for a
+/// flow going up) and the gap before the target's row.
+fn gaps_used(a: usize, b: usize) -> Vec<(usize, bool)> {
+    if a == b {
+        Vec::new()
+    } else if b == a + 1 {
+        vec![(a, true)]
+    } else if b > a {
+        vec![(a, true), (b - 1, false)]
+    } else {
+        vec![(a - 1, true), (b, false)]
+    }
+}
+
+/// A polyline with rounded corners, as cubic Béziers.
+fn rounded(points: &[(f64, f64)], radius: f64) -> Vec<[(f64, f64); 4]> {
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        let at = |t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        [a, at(1.0 / 3.0), at(2.0 / 3.0), b]
+    };
+    let towards = |from: (f64, f64), to: (f64, f64), r: f64| {
+        let d = (to.0 - from.0).hypot(to.1 - from.1);
+        if d <= f64::EPSILON {
+            from
+        } else {
+            (from.0 + (to.0 - from.0) * r / d, from.1 + (to.1 - from.1) * r / d)
+        }
+    };
+    let mut out = Vec::new();
+    let mut at = points[0];
+    for w in points.windows(3) {
+        let (prev, corner, next) = (w[0], w[1], w[2]);
+        let r = radius
+            .min((corner.0 - prev.0).hypot(corner.1 - prev.1) / 2.0)
+            .min((next.0 - corner.0).hypot(next.1 - corner.1) / 2.0);
+        let a = towards(corner, prev, r);
+        let b = towards(corner, next, r);
+        out.push(line(at, a));
+        out.push([a, corner, corner, b]);
+        at = b;
+    }
+    out.push(line(at, points[points.len() - 1]));
+    out
+}
+
 fn bezier(c: &[(f64, f64); 4], t: f64) -> (f64, f64) {
     let u = 1.0 - t;
     let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
@@ -269,6 +425,10 @@ pub(super) fn compute(g: &Graph, grouped: bool) -> Layout {
         to_port: vec![0.0; g.edges.len()],
         moved: vec![false; n],
         channels: Vec::new(),
+        row: vec![0; n],
+        gaps: Vec::new(),
+        lanes: vec![(0.0, 0.0); g.edges.len()],
+        channel_x: MARGIN + WRAP_CHANNEL * 0.4,
     };
     if n == 0 {
         return lay;
@@ -280,18 +440,25 @@ pub(super) fn compute(g: &Graph, grouped: bool) -> Layout {
     if !grouped || g.groups.is_empty() {
         let pairs: Vec<(usize, usize)> = g.edges.iter().map(|e| (e.from, e.to)).collect();
         let p = layered(&width, &height, &pairs, &first, ROW_GAP, false);
+        let w = wrap(&p.x, &p.y, &width, &height, &p.layer, &pairs);
         for v in 0..n {
-            lay.x[v] = MARGIN + p.x[v];
-            lay.y[v] = MARGIN + p.y[v];
+            let (dx, dy) = w.shift[w.row[v]];
+            lay.x[v] = MARGIN + p.x[v] + dx;
+            lay.y[v] = MARGIN + p.y[v] + dy;
         }
-        lay.channels = p
-            .gaps
-            .iter()
-            .map(|&x| Channel {
-                x: MARGIN + x,
-                group: None,
-            })
-            .collect();
+        for &x in &p.gaps {
+            // A column gap belongs to the row whose columns are on both sides.
+            if let Some(r) = w.span.iter().position(|&(a, b)| a < x && x < b) {
+                lay.channels.push(Channel {
+                    x: MARGIN + x + w.shift[r].0,
+                    group: None,
+                    row: r,
+                });
+            }
+        }
+        lay.row = w.row;
+        lay.gaps = w.gaps.iter().map(|&(a, b)| (MARGIN + a, MARGIN + b)).collect();
+        lay.assign_lanes(g);
         lay.assign_ports(g);
         return lay;
     }
@@ -342,7 +509,16 @@ pub(super) fn compute(g: &Graph, grouped: bool) -> Layout {
         .map(|e| (meta_of[e.from], meta_of[e.to]))
         .filter(|(a, b)| a != b)
         .collect();
-    let meta = layered(&meta_w, &meta_h, &pairs, &meta_first, GROUP_GAP, true);
+    let mut meta = layered(&meta_w, &meta_h, &pairs, &meta_first, GROUP_GAP, true);
+    let all_pairs: Vec<(usize, usize)> = g.edges.iter().map(|e| (meta_of[e.from], meta_of[e.to])).collect();
+    let w = wrap(&meta.x, &meta.y, &meta_w, &meta_h, &meta.layer, &all_pairs);
+    for b in 0..meta_w.len() {
+        let (dx, dy) = w.shift[w.row[b]];
+        meta.x[b] += dx;
+        meta.y[b] += dy;
+    }
+    lay.row = (0..n).map(|v| w.row[meta_of[v]]).collect();
+    lay.gaps = w.gaps.iter().map(|&(a, b)| (MARGIN + a, MARGIN + b)).collect();
 
     for (gi, p) in local.iter().enumerate() {
         let ox = MARGIN + meta.x[gi] + GROUP_PAD;
@@ -354,18 +530,142 @@ pub(super) fn compute(g: &Graph, grouped: bool) -> Layout {
         lay.channels.extend(p.gaps.iter().map(|&x| Channel {
             x: ox + x,
             group: Some(gi),
+            row: w.row[gi],
         }));
     }
     for (k, &v) in loose.iter().enumerate() {
         lay.x[v] = MARGIN + meta.x[groups + k];
         lay.y[v] = MARGIN + meta.y[groups + k];
     }
-    lay.channels.extend(meta.gaps.iter().map(|&x| Channel {
-        x: MARGIN + x,
-        group: None,
-    }));
+    lay.assign_lanes(g);
     lay.assign_ports(g);
     lay
+}
+
+/// How [`wrap`] splits a drawing into rows.
+struct Wrap {
+    /// The row of each box.
+    row: Vec<usize>,
+    /// How far each row moves (dx, dy).
+    shift: Vec<(f64, f64)>,
+    /// Each row's horizontal extent before moving.
+    span: Vec<(f64, f64)>,
+    /// Top and bottom of the gap below each row but the last, after moving.
+    gaps: Vec<(f64, f64)>,
+}
+
+/// Splits a left-to-right drawing's columns into rows, stacked top to bottom,
+/// choosing the number of rows that brings its shape closest to the golden
+/// ratio. `pairs` are the flows between boxes, which need lanes between rows.
+fn wrap(x: &[f64], y: &[f64], w: &[f64], h: &[f64], layer: &[usize], pairs: &[(usize, usize)]) -> Wrap {
+    let n = x.len();
+    let mut layers: Vec<usize> = layer.to_vec();
+    layers.sort_unstable();
+    layers.dedup();
+    let column: Vec<usize> = layer
+        .iter()
+        .map(|l| layers.binary_search(l).unwrap_or(0))
+        .collect();
+    let columns = layers.len();
+
+    // Splits the columns at `starts` (the first column of each row) and measures.
+    let measure = |starts: &[usize]| {
+        let rows = starts.len();
+        let row: Vec<usize> = column
+            .iter()
+            .map(|&c| starts.iter().rposition(|&s| s <= c).unwrap_or(0))
+            .collect();
+        let mut bounds = vec![(f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY); rows];
+        for v in 0..n {
+            let b = &mut bounds[row[v]];
+            *b = (
+                b.0.min(x[v]),
+                b.1.max(x[v] + w[v]),
+                b.2.min(y[v]),
+                b.3.max(y[v] + h[v]),
+            );
+        }
+        let mut lanes = vec![0usize; rows.saturating_sub(1)];
+        for &(a, b) in pairs {
+            for (gap, _) in gaps_used(row[a], row[b]) {
+                lanes[gap] += 1;
+            }
+        }
+        let channel = if rows > 1 { WRAP_CHANNEL } else { 0.0 };
+        let mut shift = Vec::with_capacity(rows);
+        let mut gaps = Vec::with_capacity(rows);
+        let mut top = 0.0;
+        let mut width: f64 = 0.0;
+        for (r, b) in bounds.iter().enumerate() {
+            shift.push((channel - b.0, top - b.2));
+            width = width.max(channel + b.1 - b.0);
+            top += b.3 - b.2;
+            if r + 1 < rows {
+                let gap = 2.0 * LANE_PAD + lanes[r].saturating_sub(1) as f64 * LANE_GAP;
+                gaps.push((top, top + gap));
+                top += gap;
+            }
+        }
+        let span = bounds.iter().map(|b| (b.0, b.1)).collect();
+        (
+            width / top.max(1.0),
+            Wrap {
+                row,
+                shift,
+                span,
+                gaps,
+            },
+        )
+    };
+
+    // Column extents, for balancing row widths.
+    let mut extent = vec![(f64::INFINITY, f64::NEG_INFINITY); columns];
+    for v in 0..n {
+        let e = &mut extent[column[v]];
+        *e = (e.0.min(x[v]), e.1.max(x[v] + w[v]));
+    }
+    let row_width = |i: usize, j: usize| {
+        let (a, b) = extent[i..=j]
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |acc, e| {
+                (acc.0.min(e.0), acc.1.max(e.1))
+            });
+        b - a
+    };
+
+    let mut best: Option<(f64, Wrap)> = None;
+    for rows in 1..=columns.clamp(1, MAX_ROWS) {
+        // Cut the columns into `rows` runs, keeping the widest run as narrow as
+        // possible: cost[k][j] is that width for columns 0..=j in k+1 runs.
+        let mut cost = vec![vec![f64::INFINITY; columns]; rows];
+        let mut cut = vec![vec![0usize; columns]; rows];
+        for (j, c) in cost[0].iter_mut().enumerate() {
+            *c = row_width(0, j);
+        }
+        for k in 1..rows {
+            for j in k..columns {
+                for i in k..=j {
+                    let c = cost[k - 1][i - 1].max(row_width(i, j));
+                    if c < cost[k][j] {
+                        cost[k][j] = c;
+                        cut[k][j] = i;
+                    }
+                }
+            }
+        }
+        let mut starts = vec![0usize; rows];
+        let mut j = columns - 1;
+        for k in (1..rows).rev() {
+            starts[k] = cut[k][j];
+            j = cut[k][j] - 1;
+        }
+        let (ratio, wrapped) = measure(&starts);
+        let score = (ratio / GOLDEN_RATIO).ln().abs();
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, wrapped));
+        }
+    }
+    best.map(|(_, w)| w).unwrap_or_else(|| measure(&[0]).1)
 }
 
 /// Boxes placed by [`layered`], relative to (0, 0).
@@ -376,6 +676,8 @@ struct Placed {
     height: f64,
     /// Centres of the gaps between columns.
     gaps: Vec<f64>,
+    /// The column of each box.
+    layer: Vec<usize>,
 }
 
 /// Columns for a directed graph: each node one column right of its furthest
@@ -459,6 +761,7 @@ fn layered(
             width: 0.0,
             height: 0.0,
             gaps: Vec::new(),
+            layer: Vec::new(),
         };
     }
     let succ = successors(n, pairs);
@@ -601,6 +904,7 @@ fn layered(
             .collect(),
         x,
         y,
+        layer,
     }
 }
 

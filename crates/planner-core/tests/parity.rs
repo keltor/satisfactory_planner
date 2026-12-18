@@ -265,6 +265,7 @@ fn graph_flows_balance() {
 /// Both layouts: no two nodes overlap; subfactory boxes hold their members,
 /// do not overlap each other and do not cover other nodes.
 fn check_layouts(g: &planner_core::graph::Graph) {
+    use planner_core::graph;
     for grouped in [false, true] {
         let lay = g.layout(grouped);
         let rects: Vec<_> = (0..g.nodes.len()).map(|i| lay.node_rect(g, i)).collect();
@@ -308,6 +309,16 @@ fn check_layouts(g: &planner_core::graph::Graph) {
         for e in 0..g.edges.len() {
             let (x, y) = lay.label_position(g, e);
             assert!(x.is_finite() && y.is_finite());
+            // Paths are joined up, from the source to just short of the target.
+            let path = lay.path(g, e);
+            let (sx, sy) = lay.start(g, e);
+            let (ex, ey) = lay.end(g, e);
+            let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+            assert!(near(path[0][0], (sx, sy)));
+            assert!(near(path[path.len() - 1][3], (ex - graph::ARROW_LENGTH, ey)));
+            for pair in path.windows(2) {
+                assert!(near(pair[0][3], pair[1][0]));
+            }
         }
     }
 }
@@ -416,4 +427,24 @@ fn graph_handles_large_plans() {
     g.layout(false);
     g.layout(true);
     assert!(started.elapsed().as_secs_f64() < 2.0, "{:?}", started.elapsed());
+}
+
+#[test]
+fn layouts_aim_for_the_golden_ratio() {
+    let data = data();
+    let mut hmf = default_settings();
+    hmf.outputs.insert("Desc_ModularFrameHeavy_C".into(), 10.0);
+    hmf.outputs.insert("Desc_Computer_C".into(), 5.0);
+    let mut sink = default_settings();
+    sink.max_item = Objective::MaximizeSinkPoints;
+    for s in [hmf, sink] {
+        let plan = planner_core::optimize(&data, &s).unwrap();
+        let g = planner_core::graph::build(&data, &s, &plan);
+        for grouped in [false, true] {
+            let (w, h) = g.layout(grouped).size(&g);
+            println!("ASPECT grouped={grouped} {w:.0} x {h:.0} = {:.2}", w / h);
+            assert!((1.0..2.6).contains(&(w / h)), "grouped={grouped}: {w} x {h}");
+        }
+        check_layouts(&g);
+    }
 }

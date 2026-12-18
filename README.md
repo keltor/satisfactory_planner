@@ -74,6 +74,7 @@ Machine counts are shown as `[n]`, at 100% clock speed.
 
   Click a linked row to jump to that node.
 - **Rearranging.** Drag a node, or a subfactory by its title, to move it. The flat and subfactory views keep their own arrangements until the next run, and **Reset layout** puts the current view back.
+- **Shape.** Long production chains wrap into rows, like lines of text, so the diagram comes out close to the golden ratio (about 1.6 times as wide as it is tall) instead of a long strip. Flows that continue onto a later row run in lanes between the rows.
 - **Navigating.** Drag the background to pan, use Ctrl+wheel or the toolbar to zoom, and hover over a node to highlight its flows.
 
 ## Command-line tools
