@@ -59,10 +59,23 @@ window shows which data is in use.
 | Recipes | Enable or disable recipes. A filter box narrows the list. |
 | Inputs | Items supplied from outside the factory. |
 | Outputs | The goal (lowest cost, maximize one item, or maximize sink points) and the items to deliver. |
-| Graph | A flow diagram of the plan, from resources through recipes to products, with the rate on every flow. Drag to pan, Ctrl+wheel or the toolbar to zoom, and hover over a node to highlight its flows. |
+| Graph | A flow diagram of the plan, from resources through recipes to products, with the rate on every flow, grouped into subfactories. See below. |
 | Results / Products / Ingredients | The plan, what consumes each item, and what each recipe consumes. **Copy as text** copies a tab to the clipboard. |
 
 Machine counts are shown as `[n]`, at 100% clock speed.
+
+### The Graph tab
+
+- **Subfactories.** Recipes are boxed into subfactories, each named after what it makes, as a guide to what to build together. A recipe that feeds only one other recipe is built with it. A supply chain of three or more recipes becomes its own subfactory, and an item used in several places (a shared smelter or refinery line) gets one too. Raw resources that only one subfactory uses sit inside it. Untick **Subfactories** for one flat diagram.
+- **Details.** Click a recipe, item or subfactory title for its stats in a side panel:
+  - **Recipe:** machines to build and their clock speeds, the even underclock alternative, power, craft rates, and every ingredient and product with where it comes from and goes.
+  - **Item:** its rate, share of the resource limit, extraction power, and sink points.
+  - **Subfactory:** machines by type, power, the recipes it contains, and the items it brings in and sends out.
+
+  Click a linked row to jump to that node.
+- **Rearranging.** Drag a node, or a subfactory by its title, to move it. The flat and subfactory views keep their own arrangements until the next run, and **Reset layout** puts the current view back.
+- **Shape.** Long production chains wrap into rows, like lines of text, so the diagram comes out close to the golden ratio (about 1.6 times as wide as it is tall) instead of a long strip. Flows that continue onto a later row run in lanes between the rows.
+- **Navigating.** Drag the background to pan, use Ctrl+wheel or the toolbar to zoom, and hover over a node to highlight its flows.
 
 ## Command-line tools
 

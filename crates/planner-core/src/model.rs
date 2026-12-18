@@ -33,7 +33,7 @@ use crate::settings::{Objective, Settings};
 pub const EPSILON: f64 = 0.001;
 
 /// MW drawn per resource unit/min to account for miners, extractors and pumps.
-const EXTRACTION_POWER_PER_UNIT: f64 = 0.168;
+pub(crate) const EXTRACTION_POWER_PER_UNIT: f64 = 0.168;
 
 /// Objective weight on the maximised item; large enough to dominate the other terms.
 const MAXIMIZE_WEIGHT: f64 = 99_999.0;
