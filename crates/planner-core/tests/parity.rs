@@ -5,7 +5,8 @@
 
 use std::path::Path;
 
-use planner_core::{GameData, Objective, Plan, Settings};
+use planner_core::settings::POINTS;
+use planner_core::{GameData, Plan, Settings};
 
 fn fixture(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -17,8 +18,15 @@ fn data() -> GameData {
     GameData::load(&fixture("data_1_0.json")).unwrap()
 }
 
+/// Loads a fixture with the resource weights the original derived from the limits.
+fn load_settings(name: &str) -> Settings {
+    let mut s = Settings::load(&fixture(name)).unwrap();
+    s.resource_weights = s.weights_from_limits();
+    s
+}
+
 fn default_settings() -> Settings {
-    Settings::load(&fixture("default_settings.json")).unwrap()
+    load_settings("default_settings.json")
 }
 
 /// Metrics in the order the original reported them.
@@ -156,10 +164,57 @@ fn plutonium_rod_penalty() {
 }
 
 #[test]
+fn resource_weights_price_resources() {
+    let mut s = Settings::load(&fixture("default_settings.json")).unwrap();
+    s.outputs.insert("Desc_Computer_C".into(), 5.0);
+    s.resource_weights.insert("Desc_OreCopper_C".into(), 12.0);
+    let plan = solve(&s);
+    let expected: f64 = plan
+        .resources_needed
+        .iter()
+        .map(|(k, v)| v * s.resource_weight(k))
+        .sum();
+    assert!(
+        close(plan.resources_scaled, expected),
+        "{} vs {expected}",
+        plan.resources_scaled
+    );
+
+    // Pricier copper never makes the plan use more of it.
+    let copper = |p: &Plan| {
+        p.resources_needed
+            .iter()
+            .find(|(k, _)| k == "Desc_OreCopper_C")
+            .map_or(0.0, |(_, v)| *v)
+    };
+    s.resource_weights.insert("Desc_OreCopper_C".into(), 1000.0);
+    assert!(copper(&solve(&s)) <= copper(&plan) + 1e-6);
+}
+
+#[test]
+fn machines_to_build() {
+    let data = data();
+    let mut s = default_settings();
+    s.outputs.insert("Desc_ModularFrameHeavy_C".into(), 10.0);
+    let plan = solve(&s);
+    let rows = planner_core::report::machine_rows(&data, &plan);
+    assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "{rows:?}");
+    // Every recipe's machines, rounded up, are counted under its machine.
+    let expected: u64 = plan.recipes_used.iter().map(|(_, m)| m.ceil() as u64).sum();
+    assert_eq!(rows.iter().map(|(_, n)| n).sum::<u64>(), expected);
+    assert!(
+        rows.iter().any(|(name, n)| *name == "Manufacturer" && *n > 0),
+        "{rows:?}"
+    );
+    let text = planner_core::report::results_text(&data, &s, &plan);
+    assert!(text.contains("Machines To Build:"));
+}
+
+#[test]
 fn maximize_motors() {
     let mut s = default_settings();
     s.outputs.insert("Desc_Motor_C".into(), 0.0);
-    s.max_item = Objective::MaximizeItem("Desc_Motor_C".into());
+    s.maximize = vec!["Desc_Motor_C".into()];
     let plan = solve(&s);
     assert!(
         close(output(&plan, "Desc_Motor_C"), 23179.076),
@@ -171,21 +226,49 @@ fn maximize_motors() {
 
 #[test]
 fn maximize_power() {
-    let s = Settings::load(&fixture("max_power_settings.json")).unwrap();
-    assert_eq!(s.max_item, Objective::MaximizeItem("Power_Produced".into()));
+    let s = load_settings("max_power_settings.json");
+    assert_eq!(s.maximize, vec!["Power_Produced".to_string()]);
     let plan = solve(&s);
     assert!(
         close(plan.power_produced, 2970531.4627),
         "{}",
         plan.power_produced
     );
-    assert!(close(plan.power_use, 615540.3201), "{}", plan.power_use);
+    // The original then minimised power alone; now the lowest weighted cost
+    // decides between equally powerful plans, so only the maximum is compared.
+    assert_eq!(plan.maximized.len(), 1);
+    assert!(close(plan.maximized[0].1, plan.power_produced));
+}
+
+#[test]
+fn maximize_several_outputs() {
+    let mut s = default_settings();
+    s.outputs.insert("Desc_Computer_C".into(), 2.0);
+    let motor = "Desc_Motor_C";
+    let uranium = "Desc_NuclearFuelRod_C";
+    s.maximize = vec![motor.into(), uranium.into()];
+    let both = solve(&s);
+    assert!(close(output(&both, "Desc_Computer_C"), 2.0));
+
+    // Each alone can do at least as well as when sharing.
+    s.maximize = vec![uranium.into()];
+    let rods = output(&solve(&s), uranium);
+    s.maximize = vec![motor.into()];
+    let motors = output(&solve(&s), motor);
+    let (m, r) = (output(&both, motor), output(&both, uranium));
+    println!("both: {m} motors, {r} rods; alone: {motors} motors, {rods} rods");
+    assert!(m > 0.0 && r > 0.0);
+    assert!(m <= motors * (1.0 + 1e-6) && r <= rods * (1.0 + 1e-6));
+    // Fuel rods run out of uranium long before motors run out of iron and copper,
+    // so the rods stop where they must and the motors keep rising past them.
+    assert!(m > r * 1.5, "{m} motors vs {r} rods");
+    assert_eq!(both.maximized.len(), 2);
 }
 
 #[test]
 fn maximize_sink_points() {
     let mut s = default_settings();
-    s.max_item = Objective::MaximizeSinkPoints;
+    s.maximize = vec![POINTS.into()];
     let plan = solve(&s);
     assert!(close(plan.sink_points, 291930401.7336), "{}", plan.sink_points);
     assert!(close(plan.power_use, 927222.728), "{}", plan.power_use);
@@ -419,7 +502,7 @@ fn moving_nodes_updates_the_layout() {
 fn graph_handles_large_plans() {
     let data = data();
     let mut s = default_settings();
-    s.max_item = Objective::MaximizeSinkPoints;
+    s.maximize = vec![POINTS.into()];
     let plan = planner_core::optimize(&data, &s).unwrap();
     let started = std::time::Instant::now();
     let g = planner_core::graph::build(&data, &s, &plan);
@@ -436,7 +519,7 @@ fn layouts_aim_for_the_golden_ratio() {
     hmf.outputs.insert("Desc_ModularFrameHeavy_C".into(), 10.0);
     hmf.outputs.insert("Desc_Computer_C".into(), 5.0);
     let mut sink = default_settings();
-    sink.max_item = Objective::MaximizeSinkPoints;
+    sink.maximize = vec![POINTS.into()];
     for s in [hmf, sink] {
         let plan = planner_core::optimize(&data, &s).unwrap();
         let g = planner_core::graph::build(&data, &s, &plan);

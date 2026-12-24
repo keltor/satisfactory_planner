@@ -1,11 +1,12 @@
-//! A solved plan, prepared for display, and the three result tabs.
+//! A solved plan, prepared for display on the Results tab.
 
 use std::time::Duration;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
 use planner_core::report::{self, num, num1};
-use planner_core::{GameData, Objective, Plan, Settings};
+use planner_core::settings::POINTS;
+use planner_core::{GameData, Plan, Settings};
 
 /// (label, value) rows under one heading.
 pub struct Section {
@@ -13,21 +14,10 @@ pub struct Section {
     pub rows: Vec<(SharedString, SharedString)>,
 }
 
-/// A heading with a total and a list of flows.
-pub struct FlowCard {
-    pub title: SharedString,
-    pub badge: SharedString,
-    pub rows: Vec<(SharedString, SharedString)>,
-}
-
 pub struct PlanView {
     pub headline: Vec<(SharedString, SharedString)>,
     pub sections: Vec<Section>,
-    pub products: Vec<FlowCard>,
-    pub ingredients: Vec<FlowCard>,
     pub results_text: String,
-    pub products_text: String,
-    pub ingredients_text: String,
     pub footnote: SharedString,
     pub graph: std::rc::Rc<planner_core::graph::Graph>,
 }
@@ -46,19 +36,13 @@ impl PlanView {
         };
 
         let mut headline = Vec::new();
-        match &plan.objective {
-            Objective::MaximizeSinkPoints => {
-                headline.push((s("Sink points / min"), s(num1(plan.sink_points))))
-            }
-            Objective::MaximizeItem(item) => {
-                let made = plan
-                    .items_output
-                    .iter()
-                    .find(|(k, _)| k == item)
-                    .map_or(0.0, |(_, v)| *v);
-                headline.push((s(format!("{} / min", data.name(item))), s(num(made))));
-            }
-            Objective::MinimizeCost => {}
+        for (key, made) in &plan.maximized {
+            let label = if key == POINTS {
+                "Sink points / min".to_string()
+            } else {
+                format!("{} / min", data.name(key))
+            };
+            headline.push((s(label), s(num1(*made))));
         }
         if plan.power_produced > 0.01 {
             headline.push((s("Net power (MW)"), s(num(plan.net_power()))));
@@ -99,6 +83,13 @@ impl PlanView {
                 .collect(),
         });
         sections.push(Section {
+            title: s("Machines To Build"),
+            rows: report::machine_rows(data, &plan)
+                .into_iter()
+                .map(|(n, count)| (s(n.to_string()), s(count.to_string())))
+                .collect(),
+        });
+        sections.push(Section {
             title: s("Items In Production Chain"),
             rows: rows(&plan.items_needed),
         });
@@ -117,63 +108,12 @@ impl PlanView {
             rows: totals,
         });
 
-        let mut products: Vec<FlowCard> = plan
-            .consumers
-            .iter()
-            .map(|flow| {
-                let mut rows: Vec<_> = flow
-                    .consumers
-                    .iter()
-                    .map(|(recipe, rate)| {
-                        (
-                            s(format!(
-                                "→ {}  [{}]",
-                                data.name(recipe),
-                                num(plan.machines(recipe))
-                            )),
-                            s(num(*rate)),
-                        )
-                    })
-                    .collect();
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-                FlowCard {
-                    title: s(data.name(&flow.item).to_string()),
-                    badge: s(num(flow.total)),
-                    rows,
-                }
-            })
-            .collect();
-        products.sort_by(|a, b| a.title.cmp(&b.title));
-
-        let mut ingredients: Vec<FlowCard> = plan
-            .ingredients
-            .iter()
-            .map(|flow| {
-                let mut rows: Vec<_> = flow
-                    .ingredients
-                    .iter()
-                    .map(|(item, rate)| (s(format!("← {}", data.name(item))), s(num(*rate))))
-                    .collect();
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-                FlowCard {
-                    title: s(data.name(&flow.recipe).to_string()),
-                    badge: s(format!("{} machines", num(flow.machines))),
-                    rows,
-                }
-            })
-            .collect();
-        ingredients.sort_by(|a, b| a.title.cmp(&b.title));
-
         let graph = std::rc::Rc::new(planner_core::graph::build(data, &settings, &plan));
         Self {
             graph,
             headline,
             sections,
-            products,
-            ingredients,
             results_text: report::results_text(data, &settings, &plan),
-            products_text: report::products_text(data, &plan),
-            ingredients_text: report::ingredients_text(data, &plan),
             footnote: s(format!(
                 "Solved with {} in {} ms. Rates are per minute.",
                 planner_core::Backend::default().name(),
@@ -248,31 +188,4 @@ pub fn render_results(view: &PlanView, cx: &App) -> impl IntoElement {
                 .text_color(theme.muted_foreground)
                 .child(view.footnote.clone()),
         )
-}
-
-pub fn render_flows(cards: &[FlowCard], cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    v_flex()
-        .gap_3()
-        .max_w(px(720.))
-        .children(cards.iter().map(|card| {
-            v_flex()
-                .p_3()
-                .gap_1()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(card.title.clone()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(card.badge.clone()),
-                        ),
-                )
-                .children(card.rows.iter().map(|(l, v)| row(l, v, cx)))
-        }))
 }

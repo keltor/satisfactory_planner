@@ -38,12 +38,21 @@ fn sorted(data: &GameData, keys: impl Iterator<Item = String>) -> Vec<ItemChoice
     out
 }
 
-/// Items a recipe produces: what can be requested or maximised.
+/// Items a recipe produces, plus AWESOME Sink points: what can be requested or maximised.
 pub fn outputs(data: &GameData) -> Vec<ItemChoice> {
-    sorted(
+    let mut out = sorted(
         data,
         data.producible_items().into_iter().map(|(k, _)| k.to_string()),
-    )
+    );
+    let points = planner_core::settings::POINTS;
+    out.insert(
+        0,
+        ItemChoice {
+            key: points.into(),
+            name: data.name(points).to_string().into(),
+        },
+    );
+    out
 }
 
 /// Every non-resource item used by a recipe: what can be supplied, including

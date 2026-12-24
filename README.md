@@ -66,13 +66,14 @@ window shows which data is in use.
 
 | Tab | Purpose |
 | --- | --- |
-| Resource Limits | Maximum extraction of each raw resource, per minute. |
-| Weights | Penalties for the "lowest cost" goal. Each weight has its explanation below it. |
+| Resources | The most of each raw resource the factory may extract per minute, and each resource's weight (see below). |
+| Weights | Penalties that make up the weighted cost. Each weight has its explanation below it. |
+| Machines | Turn a machine off to disable every recipe it runs (or on to enable them all). Shows how many of each machine's recipes are enabled. |
 | Recipes | Enable or disable recipes. A filter box narrows the list. |
 | Inputs | Items supplied from outside the factory. |
-| Outputs | The goal (lowest cost, maximize one item, or maximize sink points) and the items to deliver. |
+| Outputs | The items to deliver: each one either a fixed amount per minute or **Maximize**. AWESOME Sink Points can be an output too. |
+| Results | The plan: items given and returned, resources used, recipes with machine counts, how many of each machine to build (each recipe rounded up to whole machines), and totals. **Copy as text** copies it to the clipboard. |
 | Graph | A flow diagram of the plan, from resources through recipes to products, with the rate on every flow, grouped into subfactories. See below. |
-| Results / Products / Ingredients | The plan, what consumes each item, and what each recipe consumes. **Copy as text** copies a tab to the clipboard. |
 
 Machine counts are shown as `[n]`, at 100% clock speed.
 
@@ -121,16 +122,45 @@ cargo run --release -p planner-gui --features highs
 
 ## Model
 
-The model works the same way as the Python version, with one exception (see
-"Changes from the Python version" below). Each item balances
-`supplied + produced = delivered + consumed`. Raw resources stay within their
-limits. Extraction costs 0.168 MW per unit/min. The goal is one of:
+The model is based on the Python version (see "Changes from the Python
+version" below). Each item balances `supplied + produced = delivered + consumed`.
+Raw resources stay within their limits. Extraction costs 0.168 MW per unit/min.
 
-- **Lowest weighted cost**: power, items on belts, machines, raw resources,
-  "buildings scaled" (machine complexity) and "resources scaled" (rare
-  resources cost more), plus a large penalty for leftover nuclear waste.
-- **Maximize an item**.
-- **Maximize AWESOME Sink points**.
+The goal is always to deliver the outputs at the **lowest weighted cost**:
+power, items on belts, machines, raw resources, "buildings scaled" (machine
+complexity) and "resources scaled" (rare resources cost more), plus a large
+penalty for leftover nuclear waste.
+
+Outputs set to **Maximize** are settled first:
+
+1. All maximized outputs rise together, at the same rate per minute, as far as
+   the limits allow.
+2. Any that can rise no further stay at that rate. The others keep rising, and
+   step 1 repeats for them.
+3. With every maximized output held at its highest rate, the solver finds the
+   lowest-cost plan.
+
+So if Uranium Fuel Rods and Motors are both maximized, the rods stop where
+Uranium runs out and Motors keep going with what is left.
+
+### Resource weights
+
+"Resources scaled" is the sum of each resource extracted times its weight, set
+on the Resources tab. The defaults are roughly how scarce each resource is
+compared with Iron Ore:
+
+| Resource | Weight | Resource | Weight |
+| --- | --- | --- | --- |
+| Bauxite | 7.5 | Limestone | 1.3 |
+| Caterium Ore | 6.1 | Nitrogen Gas | 7.7 |
+| Coal | 2.2 | Raw Quartz | 6.8 |
+| Copper Ore | 2.5 | SAM | 9 |
+| Crude Oil | 7.3 | Sulfur | 8.5 |
+| Iron Ore | 1 | Uranium | 44 |
+|  |  | Water | 0.01 |
+
+A resource with no weight counts 1. Settings saved before version 2.2 get the
+defaults.
 
 ### Changes from the Python version
 
@@ -141,6 +171,14 @@ limits. Extraction costs 0.168 MW per unit/min. The goal is one of:
   that let the solver "farm" free Power Shards.
 - The solver reports when a plan is infeasible or unbounded. The old tool showed
   whatever GLPK left behind.
+- Resource weights are set by the user. The old model derived them from the
+  limits (the average limit, Water left out, divided by each resource's limit),
+  which tied scarcity to how much of a resource you allowed. The regression
+  tests use those derived weights.
+- There is no separate goal. The old tool could maximize one item or sink
+  points, ignoring every weight but power. Now any number of outputs can be
+  maximized, and the weighted cost then picks among the plans that reach the
+  maximum. Old saves with `max_item` load with that output set to Maximize.
 - The data no longer needs the hand-added `Power_Produced_Other/Fuel/Nuclear`
   items. Total power comes from `Power_Produced`.
 

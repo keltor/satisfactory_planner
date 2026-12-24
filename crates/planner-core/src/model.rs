@@ -27,7 +27,7 @@ use indexmap::{IndexMap, IndexSet};
 
 use crate::Error;
 use crate::data::{GameData, POWER_ITEM};
-use crate::settings::{Objective, Settings};
+use crate::settings::{POINTS, Settings};
 
 /// Values below this are treated as zero when reporting.
 pub const EPSILON: f64 = 0.001;
@@ -35,8 +35,13 @@ pub const EPSILON: f64 = 0.001;
 /// MW drawn per resource unit/min to account for miners, extractors and pumps.
 pub(crate) const EXTRACTION_POWER_PER_UNIT: f64 = 0.168;
 
-/// Objective weight on the maximised item; large enough to dominate the other terms.
+/// Objective weight on the maximised outputs; large enough to dominate the other
+/// terms of a maximising pass (only the nuclear waste penalty is larger).
 const MAXIMIZE_WEIGHT: f64 = 99_999.0;
+
+/// A maximised output may end this much (relatively) below the best found, so
+/// solver round-off never makes the final, lowest-cost pass infeasible.
+const MAXIMIZE_SLACK: f64 = 1e-7;
 
 /// Exponent for the "buildings scaled" cost: (inputs + outputs - 1)^log2(3) / 3,
 /// so one full Manufacturer = 3 Assemblers = 9 Constructors.
@@ -52,9 +57,6 @@ const WASTE_ITEMS: [&str; 6] = [
     "Desc_Ficsonium_C",
 ];
 const PLUTONIUM_ROD: &str = "Desc_PlutoniumFuelRod_C";
-
-/// Raw resource limits are clamped to this so scaling weights stay finite.
-const MIN_RESOURCE_LIMIT: f64 = 0.00001;
 
 /// Which LP solver to use.
 /// The default is HiGHS when built with the `highs` feature, else microlp.
@@ -83,7 +85,9 @@ impl Backend {
 /// [`GameData::name`] for display names.
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
-    pub objective: Objective,
+    /// Maximised outputs (item keys, or [`POINTS`]) and the amount per minute reached.
+    pub maximized: Vec<(String, f64)>,
+    /// The weighted cost of the plan.
     pub objective_value: f64,
     pub sink_points: f64,
     /// Total MW produced by generators.
@@ -148,7 +152,8 @@ pub fn optimize(data: &GameData, settings: &Settings) -> Result<Plan, Error> {
 
 pub fn optimize_with(data: &GameData, settings: &Settings, backend: Backend) -> Result<Plan, Error> {
     let model = Model::build(data, settings)?;
-    let values = model.solve(backend)?;
+    let floors = model.maximize(backend)?;
+    let values = model.solve(&model.objective, &floors, backend)?;
     Ok(model.extract(data, settings, &values))
 }
 
@@ -212,6 +217,10 @@ struct Model {
     i: IndexMap<String, Expression>,
     metrics: Metrics,
     sets: ItemSets,
+    /// Outputs to maximise: key and amount per minute.
+    targets: Vec<(String, Expression)>,
+    /// Weighted penalty for leftover nuclear waste.
+    waste: Expression,
 }
 
 struct Metrics {
@@ -239,29 +248,18 @@ impl Model {
             .map(|k| (k.clone(), vars.add(variable().min(0))))
             .collect();
 
-        // Outputs: fixed amounts, except the item being maximised.
-        let maximized = match &settings.max_item {
-            Objective::MaximizeItem(item) => Some(item.as_str()),
-            _ => None,
-        };
-        for item in settings.outputs.keys() {
-            if !sets.all.contains(item) {
+        // Outputs: fixed amounts, except the ones being maximised.
+        let maximized = |item: &str| settings.maximize.iter().any(|m| m == item);
+        for item in settings.outputs.keys().chain(&settings.maximize) {
+            if item != POINTS && !sets.all.contains(item) {
                 return Err(Error::UnknownItem(item.clone()));
             }
-        }
-        if let Some(item) = maximized
-            && !sets.all.contains(item)
-        {
-            return Err(Error::UnknownItem(item.to_string()));
         }
         let x: IndexMap<String, Expression> = sets
             .all
             .iter()
             .map(|item| {
-                let fixed = settings
-                    .outputs
-                    .get(item)
-                    .filter(|_| Some(item.as_str()) != maximized);
+                let fixed = settings.outputs.get(item).filter(|_| !maximized(item));
                 let expr = match fixed {
                     Some(&amount) => Expression::from(amount),
                     None => Expression::from(vars.add(variable().min(0))),
@@ -319,6 +317,23 @@ impl Model {
         }
 
         let metrics = Metrics::build(data, settings, &sets, &r, &x, &i);
+        if let Some(&points) = settings.outputs.get(POINTS)
+            && !maximized(POINTS)
+        {
+            constraints.push(metrics.sink_points.clone().geq(points));
+        }
+        let mut targets = Vec::new();
+        for key in &settings.maximize {
+            if targets.iter().any(|(k, _)| k == key) {
+                continue;
+            }
+            let amount = if key == POINTS {
+                metrics.sink_points.clone()
+            } else {
+                x[key].clone()
+            };
+            targets.push((key.clone(), amount));
+        }
 
         // Objective.
         let mut waste = Expression::default();
@@ -333,18 +348,14 @@ impl Model {
             waste += e.clone() / 10.0;
         }
         let w = &settings.weights;
-        let base = metrics.power_use.clone() * w.power_use + waste * w.nuclear_waste;
-        let objective = match &settings.max_item {
-            Objective::MaximizeSinkPoints => base - metrics.sink_points.clone(),
-            Objective::MaximizeItem(item) => base - x[item].clone() * MAXIMIZE_WEIGHT,
-            Objective::MinimizeCost => {
-                base + metrics.item_use.clone() * w.item_use
-                    + metrics.building_use.clone() * w.building_use
-                    + metrics.resource_use.clone() * w.resource_use
-                    + metrics.buildings_scaled.clone() * w.buildings_scaled
-                    + metrics.resources_scaled.clone() * w.resources_scaled
-            }
-        };
+        let waste = waste * w.nuclear_waste;
+        let objective = waste.clone()
+            + metrics.power_use.clone() * w.power_use
+            + metrics.item_use.clone() * w.item_use
+            + metrics.building_use.clone() * w.building_use
+            + metrics.resource_use.clone() * w.resource_use
+            + metrics.buildings_scaled.clone() * w.buildings_scaled
+            + metrics.resources_scaled.clone() * w.resources_scaled;
 
         Ok(Self {
             vars,
@@ -355,22 +366,94 @@ impl Model {
             i,
             metrics,
             sets,
+            targets,
+            waste,
         })
     }
 
-    fn solve(&self, backend: Backend) -> Result<Values, Error> {
+    /// Finds how much of each maximised output the limits allow, and returns
+    /// constraints that hold them there for the final, lowest-cost pass.
+    ///
+    /// Several outputs are raised together at the same rate per minute. When
+    /// some can go no higher, they stay where they are and the rest keep rising,
+    /// so no output is held back by another that has hit its limit.
+    fn maximize(&self, backend: Backend) -> Result<Vec<Constraint>, Error> {
+        let floor = |amount: &Expression, level: f64| {
+            amount
+                .clone()
+                .geq(level * (1.0 - MAXIMIZE_SLACK) - MAXIMIZE_SLACK)
+        };
+        let mut floors: Vec<Constraint> = Vec::new();
+        let mut open: Vec<&Expression> = self.targets.iter().map(|(_, e)| e).collect();
+        while !open.is_empty() {
+            // Raise every open output to at least t, with t as high as possible.
+            let mut vars = self.vars.clone();
+            let t = vars.add(variable().min(0));
+            let mut extra = floors.clone();
+            extra.extend(open.iter().map(|e| (*e).clone().geq(t)));
+            let goal = self.waste.clone() - Expression::from(t) * MAXIMIZE_WEIGHT;
+            let level = self.solve_with(vars, &goal, &extra, backend)?.value(t);
+
+            if open.len() == 1 {
+                floors.push(floor(open[0], level));
+                break;
+            }
+            // Which outputs can still rise while the others stay at `level`?
+            let at_level: Vec<Constraint> = open.iter().map(|e| floor(e, level)).collect();
+            let mut rising = Vec::new();
+            let mut stuck = Vec::new();
+            for (j, amount) in open.iter().enumerate() {
+                let mut extra = floors.clone();
+                extra.extend(
+                    at_level
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, _)| *k != j)
+                        .map(|(_, c)| c.clone()),
+                );
+                let goal = self.waste.clone() - (*amount).clone() * MAXIMIZE_WEIGHT;
+                let values = self.solve_with(self.vars.clone(), &goal, &extra, backend)?;
+                let best = amount.eval_with(&values);
+                if best > level * (1.0 + 1e-6) + 1e-6 {
+                    rising.push(*amount);
+                } else {
+                    stuck.push(*amount);
+                }
+            }
+            if stuck.is_empty() {
+                // Only round-off can get here; settle for the common level.
+                stuck = std::mem::take(&mut rising);
+            }
+            floors.extend(stuck.iter().map(|e| floor(e, level)));
+            open = rising;
+        }
+        Ok(floors)
+    }
+
+    fn solve(&self, objective: &Expression, extra: &[Constraint], backend: Backend) -> Result<Values, Error> {
+        self.solve_with(self.vars.clone(), objective, extra, backend)
+    }
+
+    fn solve_with(
+        &self,
+        vars: ProblemVariables,
+        objective: &Expression,
+        extra: &[Constraint],
+        backend: Backend,
+    ) -> Result<Values, Error> {
         // good_lp consumes the problem; the model is cheap to clone.
-        let problem = self.vars.clone().minimise(self.objective.clone());
-        let constraints = self.constraints.iter().cloned();
+        let all: Vec<Variable> = vars.iter_variables_with_def().map(|(v, _)| v).collect();
+        let problem = vars.minimise(objective.clone());
+        let constraints = self.constraints.iter().chain(extra).cloned();
         let result = match backend {
             Backend::MicroLp => {
                 let solution = problem.using(good_lp::microlp).with_all(constraints).solve();
-                solution.map(|s| Values::capture(&s, &self.all_vars()))
+                solution.map(|s| Values::capture(&s, &all))
             }
             #[cfg(feature = "highs")]
             Backend::Highs => {
                 let solution = problem.using(good_lp::highs).with_all(constraints).solve();
-                solution.map(|s| Values::capture(&s, &self.all_vars()))
+                solution.map(|s| Values::capture(&s, &all))
             }
         };
         result.map_err(|e| match e {
@@ -378,10 +461,6 @@ impl Model {
             ResolutionError::Unbounded => Error::Unbounded,
             other => Error::Solver(other.to_string()),
         })
-    }
-
-    fn all_vars(&self) -> Vec<Variable> {
-        self.vars.iter_variables_with_def().map(|(v, _)| v).collect()
     }
 
     fn extract(&self, data: &GameData, settings: &Settings, values: &Values) -> Plan {
@@ -449,7 +528,7 @@ impl Model {
         let sink_points = eval(&m.sink_points);
         let power_use = eval(&m.power_use);
         Plan {
-            objective: settings.max_item.clone(),
+            maximized: self.targets.iter().map(|(k, e)| (k.clone(), eval(e))).collect(),
             objective_value: eval(&self.objective),
             sink_points,
             power_produced: self.x.get(POWER_ITEM).map_or(0.0, eval),
@@ -520,24 +599,11 @@ impl Metrics {
             }
         }
 
-        // Rare resources cost more: weight = average limit / this resource's limit.
-        // Water is left out of the average, as its limit is usually huge.
-        let limit = |k: &str| settings.resource_limits.get(k).map(|l| l.max(MIN_RESOURCE_LIMIT));
-        let others: Vec<f64> = settings
-            .resource_limits
-            .keys()
-            .filter(|k| *k != "Desc_Water_C")
-            .filter_map(|k| limit(k))
-            .collect();
-        let avg_limit = if others.is_empty() {
-            1.0
-        } else {
-            others.iter().sum::<f64>() / others.len() as f64
-        };
+        // Rare resources cost more: each unit costs its resource weight.
         let mut resources_scaled = Expression::default();
         for resource in &sets.resources {
-            if let (Some(l), Some(flow)) = (limit(resource), i.get(resource)) {
-                resources_scaled += flow.clone() * (avg_limit / l);
+            if let Some(flow) = i.get(resource) {
+                resources_scaled += flow.clone() * settings.resource_weight(resource);
             }
         }
 
