@@ -94,6 +94,9 @@ impl GameData {
 
     /// Display name of an item, resource or recipe; falls back to the key.
     pub fn name<'a>(&'a self, key: &'a str) -> &'a str {
+        if key == crate::settings::POINTS {
+            return "AWESOME Sink Points";
+        }
         self.item(key)
             .map(|i| i.name.as_str())
             .or_else(|| self.recipes.get(key).map(|r| r.name.as_str()))

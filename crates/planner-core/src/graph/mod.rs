@@ -18,7 +18,7 @@ pub use layout::{ARROW_LENGTH, GROUP_HEADER, GROUP_PAD, Layout, Rect};
 use crate::data::{GameData, POWER_ITEM};
 use crate::model::{EPSILON, Plan};
 use crate::report::num;
-use crate::settings::{Objective, Settings};
+use crate::settings::{POINTS, Settings};
 
 pub const NODE_WIDTH: f64 = 270.0;
 const TITLE_HEIGHT: f64 = 30.0;
@@ -198,8 +198,7 @@ pub fn build(data: &GameData, settings: &Settings, plan: &Plan) -> Graph {
 
     // Outputs.
     let wanted = |k: &str| {
-        settings.outputs.get(k).is_some_and(|v| *v > 0.0)
-            || matches!(&settings.max_item, Objective::MaximizeItem(m) if m == k)
+        settings.outputs.get(k).is_some_and(|v| *v > 0.0) || settings.maximize.iter().any(|m| m == k)
     };
     let mut outputs: HashMap<&str, (usize, f64)> = HashMap::new();
     for (key, amount) in &plan.items_output {
@@ -210,7 +209,8 @@ pub fn build(data: &GameData, settings: &Settings, plan: &Plan) -> Graph {
             NodeKind::Power
         } else if wanted(key) {
             NodeKind::Product
-        } else if settings.max_item == Objective::MaximizeSinkPoints
+        } else if (settings.maximize.iter().any(|m| m == POINTS)
+            || settings.outputs.get(POINTS).is_some_and(|v| *v > 0.0))
             && data
                 .items
                 .get(key)

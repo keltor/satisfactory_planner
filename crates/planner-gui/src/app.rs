@@ -12,7 +12,7 @@ use gpui_kit::component::select::SelectState;
 use gpui_kit::component::{IndexPath, WindowExt as _};
 use gpui_kit::*;
 use indexmap::IndexMap;
-use planner_core::{GameData, Objective, Settings, Weights};
+use planner_core::{GameData, Settings, Weights};
 
 use crate::Startup;
 use crate::choices::{self, ItemChoice};
@@ -25,39 +25,36 @@ pub type ItemSelect = Entity<SelectState<SearchableVec<ItemChoice>>>;
 pub enum Page {
     Resources,
     Weights,
+    Machines,
     Recipes,
     Inputs,
     Outputs,
     Results,
     Graph,
-    Products,
-    Ingredients,
 }
 
 impl Page {
-    pub const ALL: [Page; 9] = [
+    pub const ALL: [Page; 8] = [
         Page::Resources,
         Page::Weights,
+        Page::Machines,
         Page::Recipes,
         Page::Inputs,
         Page::Outputs,
         Page::Results,
         Page::Graph,
-        Page::Products,
-        Page::Ingredients,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
-            Page::Resources => "Resource Limits",
+            Page::Resources => "Resources",
             Page::Weights => "Weights",
+            Page::Machines => "Machines",
             Page::Recipes => "Recipes",
             Page::Inputs => "Inputs",
             Page::Outputs => "Outputs",
             Page::Results => "Results",
             Page::Graph => "Graph",
-            Page::Products => "Products",
-            Page::Ingredients => "Ingredients",
         }
     }
 }
@@ -121,8 +118,8 @@ impl WeightField {
                  over Refineries (Iron, Caterium). Recommended 0 to optimise resources, 20 to simplify production."
             }
             WeightField::ResourcesScaled => {
-                "Penalty for rare resources: each resource is weighted by the average limit divided by its own \
-                 limit. To give Water no penalty, give it a very high limit. Recommended 1."
+                "Penalty for rare resources: each unit extracted costs its resource weight, set on the \
+                 Resources tab (Iron Ore 1, Uranium 44, Water 0.01 by default). Recommended 1."
             }
             WeightField::NuclearWaste => {
                 "Penalty for leaving nuclear waste products unsunk. Recommended 9999999 (very high)."
@@ -155,35 +152,12 @@ impl WeightField {
     }
 }
 
-/// What to optimise, as chosen on the Outputs tab.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ObjectiveMode {
-    MinimizeCost,
-    MaximizeItem,
-    MaximizeSinkPoints,
-}
-
-impl ObjectiveMode {
-    pub const ALL: [ObjectiveMode; 3] = [
-        ObjectiveMode::MinimizeCost,
-        ObjectiveMode::MaximizeItem,
-        ObjectiveMode::MaximizeSinkPoints,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ObjectiveMode::MinimizeCost => "Make the outputs at the lowest weighted cost",
-            ObjectiveMode::MaximizeItem => "Maximize one item",
-            ObjectiveMode::MaximizeSinkPoints => "Maximize AWESOME Sink points",
-        }
-    }
-}
-
-/// An item picker plus an amount per minute.
+/// An item picker plus an amount per minute, or (outputs only) "maximize".
 pub struct ItemRow {
     pub id: usize,
     pub item: ItemSelect,
     pub amount: Entity<InputState>,
+    pub maximize: bool,
 }
 
 pub struct PlannerApp {
@@ -194,11 +168,13 @@ pub struct PlannerApp {
     pub saves_dir: PathBuf,
     pub page: Page,
 
-    pub resources: Vec<(String, Entity<InputState>)>,
+    pub resources: Vec<ResourceRow>,
     pub weights: Vec<(WeightField, Entity<InputState>)>,
     pub penalize_plutonium: bool,
 
     pub recipe_enabled: IndexMap<String, bool>,
+    /// Machine key -> its display name and the recipes it runs, sorted by name.
+    pub machines: Vec<(String, String, Vec<String>)>,
     pub regular_recipes: Vec<String>,
     pub alternate_recipes: Vec<String>,
     pub recipe_filter: Entity<InputState>,
@@ -207,8 +183,6 @@ pub struct PlannerApp {
     pub output_choices: Vec<ItemChoice>,
     pub inputs: Vec<ItemRow>,
     pub outputs: Vec<ItemRow>,
-    pub objective: ObjectiveMode,
-    pub max_item: ItemSelect,
     next_row_id: usize,
 
     pub result: Option<Rc<PlanView>>,
@@ -239,7 +213,11 @@ impl PlannerApp {
         }
         let resources = resource_keys
             .into_iter()
-            .map(|k| (k, cx.new(|cx| InputState::new(window, cx))))
+            .map(|key| ResourceRow {
+                key,
+                limit: cx.new(|cx| InputState::new(window, cx)),
+                weight: cx.new(|cx| InputState::new(window, cx)),
+            })
             .collect();
         let weights = WeightField::ALL
             .into_iter()
@@ -255,6 +233,19 @@ impl PlannerApp {
         let regular_recipes = regular.into_iter().map(|(k, _)| k.clone()).collect();
         let alternate_recipes = alternate.into_iter().map(|(k, _)| k.clone()).collect();
 
+        let mut by_machine: IndexMap<&str, Vec<String>> = IndexMap::new();
+        for (key, recipe) in &data.recipes {
+            by_machine.entry(&recipe.machine).or_default().push(key.clone());
+        }
+        let mut machines: Vec<(String, String, Vec<String>)> = by_machine
+            .into_iter()
+            .map(|(key, recipes)| {
+                let name = data.machines.get(key).map_or(key, |m| m.name.as_str());
+                (key.to_string(), name.to_string(), recipes)
+            })
+            .collect();
+        machines.sort_by(|a, b| a.1.cmp(&b.1));
+
         let recipe_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter recipes"));
         let filter_events = cx.subscribe(&recipe_filter, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -263,7 +254,6 @@ impl PlannerApp {
         });
 
         let output_choices = choices::outputs(&data);
-        let max_item = new_select(&output_choices, None, window, cx);
 
         let mut app = Self {
             recipe_enabled: data.recipes.keys().map(|k| (k.clone(), true)).collect(),
@@ -278,13 +268,12 @@ impl PlannerApp {
             resources,
             weights,
             penalize_plutonium: false,
+            machines,
             regular_recipes,
             alternate_recipes,
             recipe_filter,
             inputs: Vec::new(),
             outputs: Vec::new(),
-            objective: ObjectiveMode::MinimizeCost,
-            max_item,
             next_row_id: 0,
             result: None,
             graph: Default::default(),
@@ -299,14 +288,20 @@ impl PlannerApp {
 
     /// Fills every control from `s`.
     pub fn apply_settings(&mut self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
-        for (key, input) in &self.resources {
-            let value = s
+        for row in &self.resources {
+            let limit = s
                 .resource_limits
-                .get(key)
-                .or_else(|| self.defaults.resource_limits.get(key))
+                .get(&row.key)
+                .or_else(|| self.defaults.resource_limits.get(&row.key))
                 .copied()
                 .unwrap_or(0.0);
-            set_text(input, &number_text(value), window, cx);
+            set_text(&row.limit, &number_text(limit), window, cx);
+            let weight = s
+                .resource_weights
+                .get(&row.key)
+                .copied()
+                .unwrap_or_else(|| self.defaults.resource_weight(&row.key));
+            set_text(&row.weight, &number_text(weight), window, cx);
         }
         for (field, input) in &self.weights {
             set_text(input, &number_text(field.get(&s.weights)), window, cx);
@@ -323,30 +318,37 @@ impl PlannerApp {
         }
         self.outputs.clear();
         for (key, amount) in &s.outputs {
-            self.push_row(false, Some(key), *amount, window, cx);
+            let maximize = s.maximize.contains(key);
+            self.push_row(false, Some(key), if maximize { 0.0 } else { *amount }, window, cx);
+            if let Some(row) = self.outputs.last_mut() {
+                row.maximize = maximize;
+            }
+        }
+        for key in s.maximize.iter().filter(|k| !s.outputs.contains_key(*k)) {
+            self.push_row(false, Some(key), 0.0, window, cx);
+            if let Some(row) = self.outputs.last_mut() {
+                row.maximize = true;
+            }
         }
         if self.outputs.is_empty() {
             self.push_row(false, None, 0.0, window, cx);
         }
-
-        let (mode, max_key) = match &s.max_item {
-            Objective::MinimizeCost => (ObjectiveMode::MinimizeCost, None),
-            Objective::MaximizeItem(k) => (ObjectiveMode::MaximizeItem, Some(k.as_str())),
-            Objective::MaximizeSinkPoints => (ObjectiveMode::MaximizeSinkPoints, None),
-        };
-        self.objective = mode;
-        self.max_item = new_select(&self.output_choices, max_key, window, cx);
         cx.notify();
     }
 
     /// Reads every control into settings, or explains what is wrong.
     pub fn collect_settings(&self, cx: &App) -> Result<Settings, String> {
         let mut s = Settings::default();
-        for (key, input) in &self.resources {
-            let name = self.data.name(key);
+        s.resource_weights.clear();
+        for row in &self.resources {
+            let name = self.data.name(&row.key);
             s.resource_limits.insert(
-                key.clone(),
-                parse_number(input, cx, &format!("the {name} limit"))?,
+                row.key.clone(),
+                parse_number(&row.limit, cx, &format!("the {name} limit"))?,
+            );
+            s.resource_weights.insert(
+                row.key.clone(),
+                parse_number(&row.weight, cx, &format!("the {name} weight"))?,
             );
         }
         for (field, input) in &self.weights {
@@ -363,19 +365,19 @@ impl PlannerApp {
             .map(|(k, _)| k.clone())
             .collect();
         s.inputs = collect_rows(&self.inputs, &self.data, cx, "input")?;
-        s.outputs = collect_rows(&self.outputs, &self.data, cx, "output")?;
-        s.max_item = match self.objective {
-            ObjectiveMode::MinimizeCost => Objective::MinimizeCost,
-            ObjectiveMode::MaximizeSinkPoints => Objective::MaximizeSinkPoints,
-            ObjectiveMode::MaximizeItem => match self.max_item.read(cx).selected_value() {
-                Some(key) => Objective::MaximizeItem(key.to_string()),
-                None => return Err("Choose the item to maximize on the Outputs tab.".into()),
-            },
-        };
-        if s.max_item == Objective::MinimizeCost && s.outputs.values().all(|v| *v <= 0.0) {
-            return Err(
-                "Add at least one output with an amount above 0, or choose an item to maximize.".into(),
-            );
+        let (maximized, fixed): (Vec<&ItemRow>, Vec<&ItemRow>) =
+            self.outputs.iter().partition(|r| r.maximize);
+        s.outputs = collect_rows(fixed, &self.data, cx, "output")?;
+        for row in maximized {
+            if let Some(key) = row.item.read(cx).selected_value()
+                && !s.maximize.iter().any(|k| k == key.as_ref())
+            {
+                s.outputs.shift_remove(key.as_ref());
+                s.maximize.push(key.to_string());
+            }
+        }
+        if s.maximize.is_empty() && s.outputs.values().all(|v| *v <= 0.0) {
+            return Err("Add at least one output with an amount above 0, or one set to Maximize.".into());
         }
         Ok(s)
     }
@@ -410,12 +412,20 @@ impl PlannerApp {
             id: self.next_row_id,
             item,
             amount,
+            maximize: false,
         };
         self.next_row_id += 1;
         if input {
             self.inputs.push(row)
         } else {
             self.outputs.push(row)
+        }
+        cx.notify();
+    }
+
+    pub fn set_maximize(&mut self, id: usize, maximize: bool, cx: &mut Context<Self>) {
+        if let Some(row) = self.outputs.iter_mut().find(|r| r.id == id) {
+            row.maximize = maximize;
         }
         cx.notify();
     }
@@ -427,6 +437,16 @@ impl PlannerApp {
             &mut self.outputs
         };
         rows.retain(|r| r.id != id);
+        cx.notify();
+    }
+
+    /// Enables or disables every recipe that runs in `machine`.
+    pub fn set_machine(&mut self, machine: &str, enabled: bool, cx: &mut Context<Self>) {
+        if let Some((_, _, recipes)) = self.machines.iter().find(|(k, _, _)| k == machine) {
+            for key in recipes {
+                self.recipe_enabled.insert(key.clone(), enabled);
+            }
+        }
         cx.notify();
     }
 
@@ -550,6 +570,13 @@ fn new_select(list: &[ItemChoice], key: Option<&str>, window: &mut Window, cx: &
     cx.new(|cx| SelectState::new(items, selected, window, cx).searchable(true))
 }
 
+/// One raw resource on the Resources tab.
+pub struct ResourceRow {
+    pub key: String,
+    pub limit: Entity<InputState>,
+    pub weight: Entity<InputState>,
+}
+
 fn set_text(input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
     let text = text.to_string();
     input.update(cx, |state, cx| state.set_value(text, window, cx));
@@ -575,8 +602,8 @@ fn parse_number(input: &Entity<InputState>, cx: &App, what: &str) -> Result<f64,
     }
 }
 
-fn collect_rows(
-    rows: &[ItemRow],
+fn collect_rows<'a>(
+    rows: impl IntoIterator<Item = &'a ItemRow>,
     data: &GameData,
     cx: &App,
     what: &str,

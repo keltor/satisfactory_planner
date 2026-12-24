@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use crate::data::GameData;
 use crate::model::{EPSILON, Plan};
-use crate::settings::{Objective, Settings};
+use crate::settings::{POINTS, Settings};
 
 /// Formats a number with at most two decimals, dropping trailing zeros.
 pub fn num(v: f64) -> String {
@@ -25,6 +25,24 @@ pub fn named<'a>(data: &'a GameData, rows: &'a [(String, f64)]) -> Vec<(&'a str,
     let mut out: Vec<_> = rows.iter().map(|(k, v)| (data.name(k), *v)).collect();
     out.sort_by(|a, b| a.0.cmp(b.0));
     out
+}
+
+/// Machines to build: (machine name, count), sorted by name. Each recipe gets
+/// its own machines, rounded up: 2.5 machines of a recipe means building 3
+/// (two at 100% and one at 50%).
+pub fn machine_rows<'a>(data: &'a GameData, plan: &Plan) -> Vec<(&'a str, u64)> {
+    let mut counts: std::collections::BTreeMap<&str, u64> = Default::default();
+    for (recipe, machines) in &plan.recipes_used {
+        let Some(r) = data.recipes.get(recipe) else {
+            continue;
+        };
+        let name = data
+            .machines
+            .get(&r.machine)
+            .map_or(r.machine.as_str(), |m| m.name.as_str());
+        *counts.entry(name).or_default() += crate::graph::machine_count(*machines);
+    }
+    counts.into_iter().collect()
 }
 
 /// Resource rows: (name, amount, percent of the limit).
@@ -64,7 +82,14 @@ pub fn summary(plan: &Plan) -> Vec<(&'static str, f64)> {
 /// The "Results" tab.
 pub fn results_text(data: &GameData, settings: &Settings, plan: &Plan) -> String {
     let mut out = String::new();
-    if plan.objective == Objective::MaximizeSinkPoints {
+    if !plan.maximized.is_empty() {
+        out.push_str("Maximized:\n");
+        for (key, v) in &plan.maximized {
+            let _ = writeln!(out, "{}: {}", data.name(key), num(*v));
+        }
+        out.push('\n');
+    }
+    if settings.outputs.contains_key(POINTS) && !plan.maximized.iter().any(|(k, _)| k == POINTS) {
         let _ = writeln!(out, "Sink Points: {}\n", num1(plan.sink_points));
     }
     if !plan.items_input.is_empty() {
@@ -102,6 +127,10 @@ pub fn results_text(data: &GameData, settings: &Settings, plan: &Plan) -> String
     out.push_str("\nRecipes:\n");
     for (name, v) in named(data, &plan.recipes_used) {
         let _ = writeln!(out, "{name} [{}]", num(v));
+    }
+    out.push_str("\nMachines To Build:\n");
+    for (name, n) in machine_rows(data, plan) {
+        let _ = writeln!(out, "{name}: {n}");
     }
     out.push_str("\nItems In Production Chain:\n");
     for (name, v) in named(data, &plan.items_needed) {

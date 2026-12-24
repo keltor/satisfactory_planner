@@ -220,6 +220,10 @@ fn item_details(g: &Graph, i: usize, data: &GameData, settings: &Settings) -> De
                 ));
             }
             rows.push(DetailRow::new(
+                "Resource weight",
+                num(settings.resource_weight(key)),
+            ));
+            rows.push(DetailRow::new(
                 "Extraction power",
                 format!("{} MW", num(total * EXTRACTION_POWER_PER_UNIT)),
             ));

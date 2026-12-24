@@ -4,7 +4,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -14,7 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::app::{ObjectiveMode, Page, PlannerApp};
+use crate::app::{Page, PlannerApp};
 use crate::results;
 
 impl Render for PlannerApp {
@@ -140,26 +139,37 @@ impl PlannerApp {
             Page::Recipes => self.render_recipes(cx).into_any_element(),
             Page::Inputs => self.render_rows(true, window, cx).into_any_element(),
             Page::Outputs => self.render_outputs(window, cx).into_any_element(),
-            Page::Results | Page::Graph => self.render_result_page(Page::Results, cx),
-            Page::Products => self.render_result_page(Page::Products, cx),
-            Page::Ingredients => self.render_result_page(Page::Ingredients, cx),
+            Page::Machines => self.render_machines(cx).into_any_element(),
+            Page::Results | Page::Graph => self.render_result_page(cx),
         }
     }
 
     fn render_resources(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
         page(
-            "Resource Limits",
-            "The most of each raw resource the factory may extract, per minute.",
+            "Resources",
+            "Limit: the most of each raw resource the factory may extract, per minute. \
+             Weight: what each unit extracted costs under the Resources Scaled weight; \
+             higher means the solver avoids that resource more.",
             cx,
         )
         .child(
             v_flex()
                 .gap_2()
-                .children(self.resources.iter().map(|(key, input)| {
+                .child(
                     h_flex()
                         .gap_3()
-                        .child(div().w(px(180.)).child(self.data.name(key).to_string()))
-                        .child(div().w(px(160.)).child(Input::new(input).small()))
+                        .text_color(muted)
+                        .child(div().w(px(180.)).child("Resource"))
+                        .child(div().w(px(160.)).child("Limit / min"))
+                        .child(div().w(px(120.)).child("Weight")),
+                )
+                .children(self.resources.iter().map(|row| {
+                    h_flex()
+                        .gap_3()
+                        .child(div().w(px(180.)).child(self.data.name(&row.key).to_string()))
+                        .child(div().w(px(160.)).child(Input::new(&row.limit).small()))
+                        .child(div().w(px(120.)).child(Input::new(&row.weight).small()))
                 })),
         )
     }
@@ -280,6 +290,42 @@ impl PlannerApp {
         )
     }
 
+    fn render_machines(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        page(
+            "Machines",
+            "Turn a machine off to disable every recipe it runs; turn it on to enable them again. \
+             Single recipes can still be changed on the Recipes tab.",
+            cx,
+        )
+        .child(
+            v_flex()
+                .gap_2()
+                .children(self.machines.iter().map(|(key, name, recipes)| {
+                    let on = recipes.iter().filter(|r| self.recipe_enabled[*r]).count();
+                    let key = key.clone();
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            div().w(px(260.)).child(
+                                Checkbox::new(SharedString::from(format!("machine-{key}")))
+                                    .label(name.clone())
+                                    .checked(on > 0)
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        this.set_machine(&key, *checked, cx)
+                                    })),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(format!("{on} of {} recipes enabled", recipes.len())),
+                        )
+                })),
+        )
+    }
+
     fn render_rows(&self, input: bool, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         let rows = if input { &self.inputs } else { &self.outputs };
         let (title, help) = if input {
@@ -289,12 +335,20 @@ impl PlannerApp {
                  creature remains, Power Slugs) are used only if they are listed here.",
             )
         } else {
-            ("Outputs", "Items the factory must deliver, per minute.")
+            (
+                "Outputs",
+                "What the factory must deliver: a fixed amount per minute, or Maximize to make as much as \
+                 the resource limits allow. Several maximized outputs rise together at the same rate; any \
+                 that hit a limit stop there and the rest keep rising. The plan then meets every output at \
+                 the lowest weighted cost.",
+            )
         };
         let prefix = if input { "in" } else { "out" };
+        let muted = cx.theme().muted_foreground;
         page(title, help, cx)
             .child(v_flex().gap_2().children(rows.iter().map(|row| {
                 let id = row.id;
+                let maximize = row.maximize;
                 h_flex()
                     .gap_2()
                     .child(
@@ -305,7 +359,23 @@ impl PlannerApp {
                                 .search_placeholder("Search items"),
                         ),
                     )
-                    .child(div().w(px(140.)).child(Input::new(&row.amount).small()))
+                    .child(div().w(px(140.)).map(|cell| {
+                        if maximize {
+                            cell.px_2().text_sm().text_color(muted).child("Maximum")
+                        } else {
+                            cell.child(Input::new(&row.amount).small())
+                        }
+                    }))
+                    .when(!input, |this| {
+                        this.child(
+                            Checkbox::new(SharedString::from(format!("out-max-{id}")))
+                                .label("Maximize")
+                                .checked(maximize)
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    this.set_maximize(id, *checked, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!("{prefix}-del-{id}")))
                             .ghost()
@@ -330,53 +400,12 @@ impl PlannerApp {
     }
 
     fn render_outputs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode = self.objective;
-        let selected = ObjectiveMode::ALL.iter().position(|m| *m == mode);
-        let muted = cx.theme().muted_foreground;
-        v_flex()
-            .gap_8()
-            .child(
-                page("Goal", "", cx)
-                    .child(
-                        RadioGroup::vertical("objective")
-                            .selected_index(selected)
-                            .children(ObjectiveMode::ALL.iter().map(|m| m.label()))
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.objective = ObjectiveMode::ALL[*ix];
-                                cx.notify();
-                            })),
-                    )
-                    .when(mode == ObjectiveMode::MaximizeItem, |this| {
-                        this.child(
-                            h_flex()
-                                .gap_2()
-                                .pl_6()
-                                .child(div().w(px(340.)).child(
-                                    Select::new(&self.max_item)
-                                        .small()
-                                        .placeholder("Item to maximize")
-                                        .search_placeholder("Search items"),
-                                ))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .child("The outputs below are still delivered on top."),
-                                ),
-                        )
-                    })
-                    .when(mode == ObjectiveMode::MaximizeSinkPoints, |this| {
-                        this.child(div().pl_6().text_sm().text_color(muted).child(
-                            "Uses as much of the resource limits as pays off. The outputs below are still delivered.",
-                        ))
-                    }),
-            )
-            .child(self.render_rows(false, window, cx))
+        self.render_rows(false, window, cx)
     }
 
-    fn render_result_page(&self, page_kind: Page, cx: &mut Context<Self>) -> AnyElement {
+    fn render_result_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(view) = self.result.clone() else {
-            return page(page_kind.title(), "", cx)
+            return page(Page::Results.title(), "", cx)
                 .child(
                     div()
                         .text_color(cx.theme().muted_foreground)
@@ -384,23 +413,9 @@ impl PlannerApp {
                 )
                 .into_any_element();
         };
-        let (help, text) = match page_kind {
-            Page::Products => (
-                "Each item in the chain and the recipes that consume it.",
-                view.products_text.clone(),
-            ),
-            Page::Ingredients => (
-                "Each recipe used and what it consumes.",
-                view.ingredients_text.clone(),
-            ),
-            _ => ("", view.results_text.clone()),
-        };
-        let body = match page_kind {
-            Page::Products => results::render_flows(&view.products, cx).into_any_element(),
-            Page::Ingredients => results::render_flows(&view.ingredients, cx).into_any_element(),
-            _ => results::render_results(&view, cx).into_any_element(),
-        };
-        page(page_kind.title(), help, cx)
+        let text = view.results_text.clone();
+        let body = results::render_results(&view, cx);
+        page(Page::Results.title(), "", cx)
             .child(
                 h_flex().child(
                     Button::new("copy")
